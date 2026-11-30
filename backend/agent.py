@@ -1,4 +1,3 @@
-import os
 from typing import List, Literal, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import tool
@@ -9,16 +8,17 @@ from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_core.runnables import RunnableConfig 
 
-from config import GROQ_API_KEY, GROQ_MODEL, TAVILY_API_KEY
+from config import GROQ_MODEL, TAVILY_API_KEY
 from vectorstore import get_retriever
 
 #Tools
-os.environ["TAVILY_API_KEY"] = TAVILY_API_KEY
-tavily = TavilySearch(max_results=3, topic="general")
+tavily = TavilySearch(max_results=3, topic="general") if TAVILY_API_KEY else None
 
 @tool
 def web_search_tool(query: str) -> str:
     """Up-to-date web info via Tavily"""
+    if tavily is None:
+        return "WEB_ERROR::Web search is unavailable."
     try:
         result = tavily.invoke({"query": query})
         if isinstance(result, dict) and 'results' in result:
@@ -35,10 +35,10 @@ def web_search_tool(query: str) -> str:
         return f"WEB_ERROR::{e}"
 
 @tool
-def rag_search_tool(query: str) -> str:
+def rag_search_tool(query: str, namespace: str | None = None) -> str:
     """Top-K chunks from KB (empty string if none)"""
     try:
-        retriever_instance = get_retriever()
+        retriever_instance = get_retriever(namespace=namespace)
         docs = retriever_instance.invoke(query, k=5) # Increased from 3 to 5
         return "\n\n".join(d.page_content for d in docs) if docs else ""
     except Exception as e:
@@ -51,8 +51,6 @@ class RouteDecision(BaseModel):
 
 class RagJudge(BaseModel):
     sufficient: bool = Field(..., description="True if retrieved information is sufficient to answer the user's question, False otherwise.")
-
-os.environ["GROQ_API_KEY"] = GROQ_API_KEY
 
 router_llm = ChatGroq(model=GROQ_MODEL, temperature=0).with_structured_output(RouteDecision)
 judge_llm = ChatGroq(model=GROQ_MODEL, temperature=0).with_structured_output(RagJudge)
@@ -128,7 +126,7 @@ def router_node(state: AgentState,config : RunnableConfig) -> AgentState:
         router_override_reason = "Web search disabled by user; redirected to RAG."
         print(f"Router decision overridden: changed from 'web' to 'rag' because web search is disabled.")
     
-    print(f"Router final decision: {result.route}, Reply (if 'end'): {result.reply}")
+    print(f"Router final decision: {result.route}")
     
     out = {
         "messages": state["messages"], 
@@ -152,17 +150,17 @@ def rag_node(state: AgentState,config:RunnableConfig) -> AgentState:
     # MODIFIED: Get web_search_enabled directly from the config
     web_search_enabled = config.get("configurable", {}).get("web_search_enabled", True)
     print(f"Router received web search info : {web_search_enabled}")
-    print(f"RAG query: {query}")
-    chunks = rag_search_tool.invoke(query)
+    namespace = config.get("configurable", {}).get("document_namespace")
+    chunks = rag_search_tool.invoke({"query": query, "namespace": namespace})
     
     if chunks.startswith("RAG_ERROR::"):
-        print(f"RAG Error: {chunks}. Checking web search enabled status.")
+        print("RAG lookup failed.")
         # If RAG fails, and web search is enabled, try web. Otherwise, go to answer.
         next_route = "web" if web_search_enabled else "answer"
         return {**state, "rag": "", "route": next_route}
 
     if chunks:
-        print(f"Retrieved RAG chunks (first 500 chars): {chunks[:500]}...")
+        print("Retrieved document chunks.")
     else:
         print("No RAG chunks retrieved.")
 
@@ -211,14 +209,13 @@ def web_node(state: AgentState,config:RunnableConfig) -> AgentState:
         print("Web search node entered but web search is disabled. Skipping actual search.")
         return {**state, "web": "Web search was disabled by the user.", "route": "answer"}
 
-    print(f"Web search query: {query}")
     snippets = web_search_tool.invoke(query)
     
     if snippets.startswith("WEB_ERROR::"):
-        print(f"Web Error: {snippets}. Proceeding to answer with limited info.")
+        print("Web search failed.")
         return {**state, "web": "", "route": "answer"}
 
-    print(f"Web snippets retrieved: {snippets[:200]}...")
+    print("Retrieved web search results.")
     print("--- Exiting web_node ---")
     return {**state, "web": snippets, "route": "answer"}
 
@@ -250,9 +247,7 @@ Context:
 
 Provide a helpful, accurate, and concise response based on the available information."""
 
-    print(f"Prompt sent to answer_llm: {prompt[:500]}...")
     ans = answer_llm.invoke([HumanMessage(content=prompt)]).content
-    print(f"Final answer generated: {ans[:200]}...")
     print("--- Exiting answer_node ---")
     return {
         **state,

@@ -30,15 +30,15 @@ def ensure_index_exists():
 
         print(f"Created Pinecone index: {INDEX_NAME}")
 
-def get_retriever():
+def get_retriever(namespace: str | None = None):
     """Initalizes and returns the Pinecone vector store retriever"""
     ensure_index_exists()
     
-    vectorstore = PineconeVectorStore(index_name= INDEX_NAME,embedding=embeddings)
+    vectorstore = PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings, namespace=namespace)
 
     return vectorstore.as_retriever()
 
-def add_document(text_content:str):
+def add_document(text_content: str, namespace: str | None = None):
     """add a single document to the pinecone vector store 
     Splits the  text into chunks before embedding and upserting """
 
@@ -54,5 +54,5 @@ def add_document(text_content:str):
 
     print("Splitting the document into chunks for indexing ... ")
     ensure_index_exists()
-    vectorstore= PineconeVectorStore(index_name=INDEX_NAME,embedding= embeddings)
+    vectorstore= PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings, namespace=namespace)
     vectorstore.add_documents(documents)

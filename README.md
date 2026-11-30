@@ -72,6 +72,13 @@ The backend has two main responsibilities:
 - `POST /upload-document/` extracts PDF text, chunks it, embeds it, and stores it in Pinecone.
 - `POST /chat/` streams a query through a LangGraph workflow and returns the final answer plus trace events.
 
+## Hosted deployment
+
+Deploy `deploy/streamlit_app.py` on Streamlit Community Cloud with Python 3.12. Put
+`GROQ_API_KEY` and `PINECONE_API_KEY` in the app's Secrets settings. Set
+`TAVILY_API_KEY` there to enable optional web search. The hosted app defaults to the
+`docchat-portfolio` Pinecone index and gives each visitor a separate document namespace.
+
 ## Project Structure
 
 ```text
@@ -143,7 +150,7 @@ PINECONE_ENVIRONMENT=us-east-1
 PINECONE_INDEX_NAME=rag-index
 
 GROQ_API_KEY=your_groq_api_key
-GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_MODEL=openai/gpt-oss-120b
 
 TAVILY_API_KEY=your_tavily_api_key
 FASTAPI_BASE_URL=http://127.0.0.1:8000
@@ -160,7 +167,7 @@ Environment variable notes:
 | `PINECONE_ENVIRONMENT` | Yes | Backend | Pinecone serverless region, for example `us-east-1` |
 | `PINECONE_INDEX_NAME` | Yes | Backend | Vector index name, for example `rag-index` |
 | `GROQ_API_KEY` | Yes | Backend | Groq API key |
-| `GROQ_MODEL` | No | Backend | Groq model, defaults to `llama-3.3-70b-versatile` |
+| `GROQ_MODEL` | No | Backend | Groq model, defaults to `openai/gpt-oss-120b` |
 | `TAVILY_API_KEY` | Yes for web search | Backend | Tavily API key |
 | `FASTAPI_BASE_URL` | No | Frontend | Backend URL, defaults to `http://localhost:8000` |
 | `DOC_SOURCE_DIR` | No | Backend config | Defaults to `data` |

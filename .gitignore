@@ -12,3 +12,4 @@ wheels/
 .env
 __pycache__
 mlruns
+.streamlit/secrets.toml

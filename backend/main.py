@@ -3,8 +3,9 @@ import os
 import time
 from typing import List, Dict, Any
 import tempfile
+from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, status, UploadFile, File
+from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form
 from pydantic import BaseModel, Field
 from langchain_core.messages import HumanMessage, AIMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -13,6 +14,7 @@ from langchain_community.document_loaders import PyPDFLoader
 
 
 from agent import rag_agent
+from config import DOCCHAT_SESSION_ISOLATION, TAVILY_API_KEY
 from vectorstore import add_document
 
 # Initialize FastAPI app
@@ -47,24 +49,39 @@ class DocumentUploadResponse(BaseModel):
     filename: str
     processed_chunks: int
 
+def document_namespace(session_id: str | None) -> str | None:
+    if not DOCCHAT_SESSION_ISOLATION:
+        return None
+    try:
+        parsed = UUID(session_id or "")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="A valid chat session is required.") from None
+    if parsed.version != 4 or str(parsed) != session_id:
+        raise HTTPException(status_code=422, detail="A valid chat session is required.")
+    return f"docchat-{parsed}"
+
+
 # --- Document Upload Endpoint ---
 @app.post("/upload-document/", response_model=DocumentUploadResponse, status_code=status.HTTP_200_OK)
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...), session_id: str | None = Form(None)):
     """
     Uploads a PDF document, extracts text, and adds it to the RAG knowledge base.
     """
-    if not file.filename.endswith(".pdf"):
+    namespace = document_namespace(session_id)
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only PDF files are supported."
         )
 
+    max_bytes = 10 * 1024 * 1024
+    file_content = await file.read(max_bytes + 1 if namespace else -1)
+    if namespace and len(file_content) > max_bytes:
+        raise HTTPException(status_code=413, detail="PDFs must be 10 MB or smaller.")
+
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
-        file_content = await file.read()
         tmp_file.write(file_content)
         temp_file_path = tmp_file.name
-    
-    print(f"Received PDF for upload: {file.filename}. Saved temporarily to {temp_file_path}")
 
     try:
         loader = PyPDFLoader(temp_file_path)
@@ -73,7 +90,7 @@ async def upload_document(file: UploadFile = File(...)):
         total_chunks_added = 0
         if documents:
             full_text_content = "\n\n".join([doc.page_content for doc in documents])
-            add_document(full_text_content)
+            add_document(full_text_content, namespace=namespace)
             total_chunks_added = len(documents)
         
         return DocumentUploadResponse(
@@ -82,21 +99,23 @@ async def upload_document(file: UploadFile = File(...)):
             processed_chunks=total_chunks_added
         )
     except Exception as e:
-        print(f"Error processing PDF document: {e}")
+        print(f"PDF indexing failed: {type(e).__name__}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process PDF: {e}"
+            detail="Failed to process this PDF."
         )
     finally:
         if os.path.exists(temp_file_path):
             os.remove(temp_file_path)
-            print(f"Cleaned up temporary file: {temp_file_path}")
 
 
 
 # --- Chat Endpoint ---
 @app.post("/chat/", response_model=AgentResponse)
 async def chat_with_agent(request: QueryRequest):
+    namespace = document_namespace(request.session_id)
+    if namespace and not 1 <= len(request.query.strip()) <= 2000:
+        raise HTTPException(status_code=422, detail="Questions must be 1 to 2,000 characters.")
     trace_events_for_frontend: List[TraceEvent] = []
     
     try:
@@ -104,16 +123,15 @@ async def chat_with_agent(request: QueryRequest):
         config = {
             "configurable": {
                 "thread_id": request.session_id,
-                "web_search_enabled": request.enable_web_search
+                "web_search_enabled": request.enable_web_search and bool(TAVILY_API_KEY),
+                "document_namespace": namespace
             }
         }
         inputs = {"messages": [HumanMessage(content=request.query)]}
 
         final_message = ""
         
-        print(f"--- Starting Agent Stream for session {request.session_id} ---")
-        print(f"Web Search Enabled: {request.enable_web_search}") # For server-side debugging
-
+        s = None
         for i, s in enumerate(rag_agent.stream(inputs, config=config)):
             current_node_name = None
             node_output_state = None
@@ -206,16 +224,16 @@ async def chat_with_agent(request: QueryRequest):
              print("Agent finished, but no final AIMessage found in the final state after stream completion.")
              raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Agent did not return a valid response (final AI message not found).")
 
-        print(f"--- Agent Stream Ended. Final Response: {final_message[:200]}... ---")
-
         return AgentResponse(response=final_message, trace_events=trace_events_for_frontend)
 
+    except HTTPException:
+        raise
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        error_details = f"Error during agent invocation: {e}"
-        print(error_details)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Internal Server Error: {e}")
+        print(f"Agent invocation failed: {type(e).__name__}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="The assistant could not complete the request.",
+        ) from None
     
 
 @app.get("/health")

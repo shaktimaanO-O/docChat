@@ -1,3 +1,6 @@
+import json
+
+import requests
 import streamlit as st
 from config import FRONTEND_CONFIG
 from session_manager import init_session_state
@@ -10,19 +13,19 @@ from ui_components import (
 )
 from backend_api import chat_with_backend_agent
 
-def main():
+def main(fastapi_base_url: str | None = None):
     """Main function to run the Streamlit application."""
     
     # Initialize session state variables
     init_session_state()
 
     # Get FastAPI base URL from config
-    fastapi_base_url = FRONTEND_CONFIG["FASTAPI_BASE_URL"]
+    fastapi_base_url = fastapi_base_url or FRONTEND_CONFIG["FASTAPI_BASE_URL"]
 
     # Render UI sections
     display_header()
     render_document_upload_section(fastapi_base_url)
-    render_agent_settings_section()
+    render_agent_settings_section(FRONTEND_CONFIG["WEB_SEARCH_AVAILABLE"])
 
     st.header("Chat with the Agent")
     display_chat_history()

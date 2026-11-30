@@ -1,12 +1,15 @@
 import streamlit as st
+from config import FRONTEND_CONFIG
 from backend_api import upload_document_to_backend, chat_with_backend_agent
 from session_manager import init_session_state # Import to access session state
 
 def display_header():
     """Renders the main title and introductory markdown."""
-    st.set_page_config(page_title="AI Agent Chatbot", layout="wide") # Set page config here
-    st.title("🤖 AI Agent Chatbot")
-    st.markdown("Ask me anything! I can answer questions using my internal knowledge (RAG) or by searching the web.")
+    st.set_page_config(page_title="DocChat", layout="wide")
+    st.title("DocChat")
+    st.markdown("Upload a PDF and ask questions about it.")
+    if FRONTEND_CONFIG["SESSION_ISOLATION"]:
+        st.caption("Pinecone indexes each chat session separately. Relevant PDF passages are sent to Groq when you ask a question.")
     st.markdown("---")
 
 def render_document_upload_section(fastapi_base_url: str):
@@ -22,7 +25,7 @@ def render_document_upload_section(fastapi_base_url: str):
             if uploaded_file is not None:
                 with st.spinner(f"Uploading {uploaded_file.name}..."):
                     try:
-                        upload_data = upload_document_to_backend(fastapi_base_url, uploaded_file)
+                        upload_data = upload_document_to_backend(fastapi_base_url, uploaded_file, st.session_state.session_id)
                         st.success(f"PDF '{upload_data.get('filename')}' uploaded successfully! Processed {upload_data.get('processed_chunks')} pages.")
                     except Exception as e:
                         st.error(f"An error occurred during upload: {e}")
@@ -30,7 +33,7 @@ def render_document_upload_section(fastapi_base_url: str):
                 st.warning("Please upload a PDF file before clicking 'Upload PDF'.")
     st.markdown("---")
 
-def render_agent_settings_section():
+def render_agent_settings_section(web_search_available: bool = True):
     """
     Renders the section for agent settings, including the web search toggle.
     Updates the 'web_search_enabled' flag in session state.
@@ -40,7 +43,8 @@ def render_agent_settings_section():
     # The value is directly updated in st.session_state.web_search_enabled
     st.session_state.web_search_enabled = st.checkbox(
         "Enable Web Search (🌐)", 
-        value=st.session_state.web_search_enabled,
+        value=st.session_state.web_search_enabled if web_search_available else False,
+        disabled=not web_search_available,
         help="If enabled, the agent can use web search when its knowledge base is insufficient. If disabled, it will only use uploaded documents."
     )
     st.markdown("---")

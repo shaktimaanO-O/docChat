@@ -1,0 +1,17 @@
+fastapi
+langchain-community
+langchain-core
+langchain-groq
+langchain-huggingface
+langchain-pinecone
+langchain-tavily
+langchain-text-splitters
+langgraph
+pinecone
+pypdf
+python-dotenv
+python-multipart
+requests
+sentence-transformers
+streamlit
+uvicorn
