@@ -1,63 +1,44 @@
 import requests
-import json
 
-def upload_document_to_backend(fastapi_base_url: str, uploaded_file, session_id: str | None = None):
-    """
-    Sends a PDF document to the FastAPI backend for upload and indexing.
-    
-    Args:
-        fastapi_base_url (str): The base URL of the FastAPI backend.
-        uploaded_file (streamlit.runtime.uploaded_file_manager.UploadedFile): The file object from Streamlit's file_uploader.
-        
-    Returns:
-        dict: The JSON response from the backend on success.
-        
-    Raises:
-        requests.exceptions.RequestException: If the HTTP request fails.
-        json.JSONDecodeError: If the response is not valid JSON.
-    """
-    # Prepare the file for a multipart/form-data request
-    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-    
-    # Make a POST request to the backend's upload endpoint
-    response = requests.post(
+
+class DocChatAPIError(Exception):
+    """A user-facing error from a DocChat request."""
+
+
+def _post_json(url, *, timeout, **payload):
+    try:
+        response = requests.post(url, timeout=timeout, **payload)
+    except requests.Timeout:
+        raise DocChatAPIError("The request took too long. Please try again.") from None
+    except requests.RequestException:
+        raise DocChatAPIError("DocChat could not connect to its backend. Please try again.") from None
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+
+    if response.ok and isinstance(data, dict):
+        return data
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, str):
+        raise DocChatAPIError(detail)
+    raise DocChatAPIError("DocChat could not complete the request. Please try again.")
+
+
+def upload_document_to_backend(fastapi_base_url, uploaded_file, session_id=None):
+    return _post_json(
         f"{fastapi_base_url}/upload-document/",
-        files=files,
+        files={"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)},
         data={"session_id": session_id} if session_id else None,
         timeout=120,
     )
-    response.raise_for_status() # Raise HTTPError for bad responses (4xx or 5xx)
-    
-    return response.json()
 
-def chat_with_backend_agent(fastapi_base_url: str, session_id: str, query: str, enable_web_search: bool):
-    """
-    Sends a chat query to the FastAPI backend's agent.
-    
-    Args:
-        fastapi_base_url (str): The base URL of the FastAPI backend.
-        session_id (str): Unique ID for the current chat session.
-        query (str): The user's chat message.
-        enable_web_search (bool): Flag indicating if web search is enabled.
-        
-    Returns:
-        tuple: (agent_response_text: str, trace_events: list)
-        
-    Raises:
-        requests.exceptions.RequestException: If the HTTP request fails.
-        json.JSONDecodeError: If the response is not valid JSON.
-    """
-    payload = {
-        "session_id": session_id,
-        "query": query,
-        "enable_web_search": enable_web_search
-    }
-    
-    response = requests.post(f"{fastapi_base_url}/chat/", json=payload, timeout=90)
-    response.raise_for_status() # Raise an exception for HTTP errors (4xx or 5xx)
-    
-    data = response.json()
-    agent_response = data.get("response", "Sorry, I couldn't get a response from the agent.")
-    trace_events = data.get("trace_events", [])
-    
-    return agent_response, trace_events
+
+def chat_with_backend_agent(fastapi_base_url, session_id, query, enable_web_search):
+    data = _post_json(
+        f"{fastapi_base_url}/chat/",
+        json={"session_id": session_id, "query": query, "enable_web_search": enable_web_search},
+        timeout=90,
+    )
+    return data.get("response", "DocChat did not return an answer."), data.get("trace_events", [])

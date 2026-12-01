@@ -1,6 +1,3 @@
-import json
-
-import requests
 import streamlit as st
 from config import FRONTEND_CONFIG
 from session_manager import init_session_state
@@ -11,7 +8,7 @@ from ui_components import (
     display_chat_history, 
     display_trace_events
 )
-from backend_api import chat_with_backend_agent
+from backend_api import DocChatAPIError, chat_with_backend_agent
 
 def main(fastapi_base_url: str | None = None):
     """Main function to run the Streamlit application."""
@@ -31,7 +28,8 @@ def main(fastapi_base_url: str | None = None):
     display_chat_history()
 
     # User input field
-    if prompt := st.chat_input("Your message"):
+    limit = 2000 if FRONTEND_CONFIG["SESSION_ISOLATION"] else None
+    if prompt := st.chat_input("Your message", max_chars=limit):
         # Add user's message to chat history and display immediately
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
@@ -57,18 +55,9 @@ def main(fastapi_base_url: str | None = None):
                     # Display the workflow trace
                     display_trace_events(trace_events)
                     
-                except requests.exceptions.ConnectionError:
-                    st.error("Could not connect to the FastAPI backend. Please ensure it's running.")
-                    st.session_state.messages.append({"role": "assistant", "content": "Error: Could not connect to the backend."})
-                except requests.exceptions.RequestException as e:
-                    st.error(f"An error occurred with the request: {e}")
-                    st.session_state.messages.append({"role": "assistant", "content": f"Error: {e}"})
-                except json.JSONDecodeError:
-                    st.error("Received an invalid response from the backend.")
-                    st.session_state.messages.append({"role": "assistant", "content": "Error: Invalid response from backend."})
-                except Exception as e:
-                    st.error(f"An unexpected error occurred: {e}")
-                    st.session_state.messages.append({"role": "assistant", "content": f"Unexpected Error: {e}"})
+                except DocChatAPIError as error:
+                    st.error(str(error))
+                    st.session_state.messages.append({"role": "assistant", "content": str(error)})
 
 if __name__ == "__main__":
     main()

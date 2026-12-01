@@ -1,10 +1,15 @@
-from typing import List, Literal, TypedDict
+from typing import Annotated, List, Literal, TypedDict
+
+from groq import BadRequestError
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
 from langchain_tavily import TavilySearch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from langgraph.graph import StateGraph, END
+from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_core.runnables import RunnableConfig 
 
@@ -46,28 +51,43 @@ def rag_search_tool(query: str, namespace: str | None = None) -> str:
 
 #Pydantic schemas
 class RouteDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     route: Literal["rag", "web", "answer", "end"]
-    reply: str | None = Field(None, description="Filled only when route == 'end'")
+    reply: str | None = Field(description="The greeting for route 'end', otherwise null.")
 
 class RagJudge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     sufficient: bool = Field(..., description="True if retrieved information is sufficient to answer the user's question, False otherwise.")
 
-router_llm = ChatGroq(model=GROQ_MODEL, temperature=0).with_structured_output(RouteDecision)
-judge_llm = ChatGroq(model=GROQ_MODEL, temperature=0).with_structured_output(RagJudge)
+decision_llm = ChatGroq(model=GROQ_MODEL, temperature=0)
+
+
+def decision_chain(schema: type[BaseModel]):
+    if GROQ_MODEL not in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+        return decision_llm.with_structured_output(schema)
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {"name": schema.__name__, "schema": schema.model_json_schema(), "strict": True},
+    }
+    return decision_llm.bind(response_format=response_format) | PydanticOutputParser(pydantic_object=schema)
+
+
+router_llm = decision_chain(RouteDecision)
+judge_llm = decision_chain(RagJudge)
 answer_llm = ChatGroq(model=GROQ_MODEL, temperature=0.7)
 
 # Shared state type
 class AgentState(TypedDict, total=False):
-    messages: List[BaseMessage]
+    messages: Annotated[List[BaseMessage], add_messages]
     route: Literal["rag", "web", "answer", "end"]
     rag: str
+    rag_sufficient: bool
     web: str
     web_search_enabled: bool # NEW: Add web search enabled flag to state
 
 #Node 1: router (decision)
 def router_node(state: AgentState,config : RunnableConfig) -> AgentState:
     print("\n--- Entering router_node ---")
-    query = next((m.content for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), "")
     
     #Get web_search_enabled directly from the config
     web_search_enabled = config.get("configurable", {}).get("web_search_enabled", True) # <-- CHANGED LINE
@@ -109,12 +129,12 @@ def router_node(state: AgentState,config : RunnableConfig) -> AgentState:
         "\n- User: 'Hello there!' -> Route: 'end', reply='Hello! How can I assist you today?'"
     )
 
-    messages = [
-        ("system", system_prompt),
-        ("user", query)
-    ]
-    
-    result: RouteDecision = router_llm.invoke(messages)
+    messages = [("system", system_prompt), *state["messages"][-7:]]
+    try:
+        result: RouteDecision = router_llm.invoke(messages)
+    except (BadRequestError, OutputParserException, ValidationError):
+        print("Router structured response failed. Attempting document retrieval.")
+        result = RouteDecision(route="rag", reply=None)
     
     initial_router_decision = result.route
     router_override_reason = None
@@ -129,16 +149,18 @@ def router_node(state: AgentState,config : RunnableConfig) -> AgentState:
     print(f"Router final decision: {result.route}")
     
     out = {
-        "messages": state["messages"], 
         "route": result.route,
-        "web_search_enabled": web_search_enabled 
+        "rag": "",
+        "rag_sufficient": False,
+        "web": "",
+        "web_search_enabled": web_search_enabled,
     }
     if router_override_reason: #for tracing(override reason)
         out["initial_router_decision"] = initial_router_decision
         out["router_override_reason"] = router_override_reason
 
     if result.route == "end":
-        out["messages"] = state["messages"] + [AIMessage(content=result.reply or "Hello!")]
+        out["messages"] = [AIMessage(content=result.reply or "Hello!")]
     
     print("--- Exiting router_node ---")
     return out
@@ -153,16 +175,11 @@ def rag_node(state: AgentState,config:RunnableConfig) -> AgentState:
     namespace = config.get("configurable", {}).get("document_namespace")
     chunks = rag_search_tool.invoke({"query": query, "namespace": namespace})
     
-    if chunks.startswith("RAG_ERROR::"):
-        print("RAG lookup failed.")
-        # If RAG fails, and web search is enabled, try web. Otherwise, go to answer.
-        next_route = "web" if web_search_enabled else "answer"
-        return {**state, "rag": "", "route": next_route}
+    if not chunks or chunks.startswith("RAG_ERROR::"):
+        print("No document context was available.")
+        return {"rag": "", "rag_sufficient": False, "route": "web" if web_search_enabled else "answer"}
 
-    if chunks:
-        print("Retrieved document chunks.")
-    else:
-        print("No RAG chunks retrieved.")
+    print("Retrieved document chunks.")
 
     judge_messages = [
         ("system", (
@@ -179,22 +196,17 @@ def rag_node(state: AgentState,config:RunnableConfig) -> AgentState:
         )),
         ("user", f"Question: {query}\n\nRetrieved info: {chunks}\n\nIs this sufficient to answer the question?")
     ]
-    verdict: RagJudge = judge_llm.invoke(judge_messages)
-    print(f"RAG Judge verdict: {verdict.sufficient}")
-    print("--- Exiting rag_node ---")
-    
-    #Decide next route based on sufficiency AND web_search_enabled
-    if verdict.sufficient:
-        next_route = "answer"
-    else:
-        next_route = "web" if web_search_enabled else "answer" # If not sufficient, only go to web if enabled
-        print(f"RAG not sufficient. Web search enabled: {web_search_enabled}. Next route: {next_route}")
+    try:
+        sufficient = judge_llm.invoke(judge_messages).sufficient
+    except (BadRequestError, OutputParserException, ValidationError):
+        print("Judge structured response failed. Continuing with retrieved passages.")
+        return {"rag": chunks, "rag_sufficient": False, "route": "answer"}
 
+    print(f"RAG Judge verdict: {sufficient}")
     return {
-        **state,
         "rag": chunks,
-        "route": next_route,
-        "web_search_enabled": web_search_enabled 
+        "rag_sufficient": sufficient,
+        "route": "web" if not sufficient and web_search_enabled else "answer",
     }
 
 # Node 3: web search
@@ -235,10 +247,12 @@ def answer_node(state: AgentState) -> AgentState:
     
     context = "\n\n".join(ctx_parts)
     if not context.strip():
-        context = "No external context was available for this query. Try to answer based on general knowledge if possible."
+        context = "No external context was available for this question."
 
-    prompt = f"""Please answer the user's question using the provided context.
-If the context is empty or irrelevant, try to answer based on your general knowledge.
+    prompt = f"""Answer the user's question using the conversation and the context below.
+For questions about an uploaded document, cite a short supporting passage when available.
+If the uploaded document does not provide the requested information, say so.
+For other questions, you may use general knowledge and identify it as such.
 
 Question: {user_q}
 
@@ -247,12 +261,10 @@ Context:
 
 Provide a helpful, accurate, and concise response based on the available information."""
 
-    ans = answer_llm.invoke([HumanMessage(content=prompt)]).content
+    history = state["messages"][:-1][-6:]
+    ans = answer_llm.invoke([*history, HumanMessage(content=prompt)]).content
     print("--- Exiting answer_node ---")
-    return {
-        **state,
-        "messages": state["messages"] + [AIMessage(content=ans)]
-    }
+    return {"messages": [AIMessage(content=ans)]}
 
 #Routing helpers
 def from_router(st: AgentState) -> Literal["rag", "web", "answer", "end"]:

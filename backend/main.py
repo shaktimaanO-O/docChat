@@ -7,6 +7,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form
 from pydantic import BaseModel, Field
+from pypdf.errors import PdfReadError
 from langchain_core.messages import HumanMessage, AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_community.document_loaders import PyPDFLoader
@@ -84,20 +85,27 @@ async def upload_document(file: UploadFile = File(...), session_id: str | None =
         temp_file_path = tmp_file.name
 
     try:
-        loader = PyPDFLoader(temp_file_path)
-        documents = loader.load()
-
-        total_chunks_added = 0
-        if documents:
-            full_text_content = "\n\n".join([doc.page_content for doc in documents])
-            add_document(full_text_content, namespace=namespace)
-            total_chunks_added = len(documents)
+        documents = PyPDFLoader(temp_file_path).load()
+        full_text_content = "\n\n".join(page.page_content.strip() for page in documents if page.page_content.strip())
+        if not full_text_content:
+            raise HTTPException(
+                status_code=422,
+                detail="This PDF has no selectable text. Upload a searchable PDF or run OCR first.",
+            )
+        add_document(full_text_content, namespace=namespace)
         
         return DocumentUploadResponse(
             message=f"PDF '{file.filename}' successfully uploaded and indexed.",
             filename=file.filename,
-            processed_chunks=total_chunks_added
+            processed_chunks=len(documents)
         )
+    except HTTPException:
+        raise
+    except PdfReadError:
+        raise HTTPException(
+            status_code=400,
+            detail="This PDF could not be opened. Check that it is readable and does not require a password.",
+        ) from None
     except Exception as e:
         print(f"PDF indexing failed: {type(e).__name__}")
         raise HTTPException(
@@ -164,7 +172,7 @@ async def chat_with_agent(request: QueryRequest):
                 rag_context = node_output_state.get("rag", "")
                 rag_content_summary = rag_context[:200] + "..." if rag_context else ""
                 
-                rag_sufficient = node_output_state.get("route") == "answer" 
+                rag_sufficient = node_output_state.get("rag_sufficient", False)
                 
                 if rag_sufficient:
                     event_description = f"RAG Lookup performed. Content found and deemed sufficient. Proceeding to answer."
@@ -174,7 +182,11 @@ async def chat_with_agent(request: QueryRequest):
                         "sufficiency_verdict": "Sufficient"
                     }
                 else:
-                    event_description = f"RAG Lookup performed. Content NOT sufficient. Diverting to web search."
+                    event_description = (
+                        "Document evidence was insufficient. Checking the web."
+                        if node_output_state.get("route") == "web"
+                        else "Document evidence did not establish a complete answer."
+                    )
                     event_details = {
                         "retrieved_content_summary": rag_content_summary,
                         "retrieved_context": rag_context,

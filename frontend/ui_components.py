@@ -1,6 +1,6 @@
 import streamlit as st
 from config import FRONTEND_CONFIG
-from backend_api import upload_document_to_backend, chat_with_backend_agent
+from backend_api import DocChatAPIError, upload_document_to_backend
 from session_manager import init_session_state # Import to access session state
 
 def display_header():
@@ -27,8 +27,8 @@ def render_document_upload_section(fastapi_base_url: str):
                     try:
                         upload_data = upload_document_to_backend(fastapi_base_url, uploaded_file, st.session_state.session_id)
                         st.success(f"PDF '{upload_data.get('filename')}' uploaded successfully! Processed {upload_data.get('processed_chunks')} pages.")
-                    except Exception as e:
-                        st.error(f"An error occurred during upload: {e}")
+                    except DocChatAPIError as error:
+                        st.error(str(error))
             else:
                 st.warning("Please upload a PDF file before clicking 'Upload PDF'.")
     st.markdown("---")

@@ -75,7 +75,9 @@ fsspec==2026.9.0
     #   huggingface-hub
     #   torch
 groq==0.37.1
-    # via langchain-groq
+    # via
+    #   -r deploy/requirements.in
+    #   langchain-groq
 h11==0.16.0
     # via
     #   httpcore
